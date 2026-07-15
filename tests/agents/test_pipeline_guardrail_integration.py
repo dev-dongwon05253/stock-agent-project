@@ -7,7 +7,11 @@ def _stub_worker_nodes(monkeypatch):
     monkeypatch.setattr(pipeline, "run_qual", lambda s: s)
     monkeypatch.setattr(pipeline, "run_competitor", lambda s: s)
     monkeypatch.setattr(pipeline, "run_macro", lambda s: s)
-    monkeypatch.setattr(pipeline, "run_investment_analyst", lambda s: s)
+    monkeypatch.setattr(
+        pipeline,
+        "run_investment_analyst",
+        lambda s, **kwargs: s,
+    )
 
 
 def test_pipeline_guardrail_redacts_and_downgrades(monkeypatch):
@@ -36,6 +40,12 @@ def test_pipeline_guardrail_redacts_and_downgrades(monkeypatch):
 
 def test_pipeline_guardrail_retries_revisable_failure(monkeypatch):
     calls = {"strategist": 0}
+    revision_contexts = []
+
+    def fake_run_investment_analyst(state, *, revision_context=None):
+        if revision_context is not None:
+            revision_contexts.append(revision_context)
+        return state
 
     def fake_run_strategist(state):
         calls["strategist"] += 1
@@ -63,6 +73,11 @@ def test_pipeline_guardrail_retries_revisable_failure(monkeypatch):
 
     monkeypatch.setattr(pipeline, "run_strategist", fake_run_strategist)
     _stub_worker_nodes(monkeypatch)
+    monkeypatch.setattr(
+        pipeline,
+        "run_investment_analyst",
+        fake_run_investment_analyst,
+    )
 
     out = pipeline.run_phase1_analysis("test query")
 
@@ -70,6 +85,13 @@ def test_pipeline_guardrail_retries_revisable_failure(monkeypatch):
     assert out.state.guardrail.passed is True
     assert out.state.guardrail.needs_revision is False
     assert out.tier1.headline == "추가 근거를 반영해 보유 유지 검토가 우세합니다."
+    assert revision_contexts
+    assert revision_contexts[0]["previous_response"]["headline"] == "근거가 부족한 매수 의견입니다."
+    assert any(
+        check["name"] == "evidence_sufficiency"
+        for check in revision_contexts[0]["failed_checks"]
+    )
+    assert revision_contexts[0]["warnings"]
 
 
 def test_pipeline_guardrail_revision_strategy_failure_is_degraded(monkeypatch):

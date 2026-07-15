@@ -350,6 +350,16 @@ def _apply_guardrail_node(state: AnalysisGraphState) -> dict[str, Any]:
             while attempt < max_retries and (last_guardrail.needs_revision or not last_guardrail.passed):
                 attempt += 1
 
+                revision_context = {
+                    "previous_response": last_strategist.model_dump(mode="json"),
+                    "failed_checks": [
+                        check
+                        for check in last_guardrail.checks
+                        if check.get("passed") is False
+                    ],
+                    "warnings": list(last_guardrail.warnings),
+                }
+
                 try:
                     patched = run_recomposer(
                         _agent_state({
@@ -384,7 +394,10 @@ def _apply_guardrail_node(state: AnalysisGraphState) -> dict[str, Any]:
                 last_strategist = patched.strategist
 
                 try:
-                    patched = run_investment_analyst(patched)
+                    patched = run_investment_analyst(
+                        patched,
+                        revision_context=revision_context,
+                    )
                 except Exception:
                     pass
 
