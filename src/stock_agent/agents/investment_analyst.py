@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from pydantic import ValidationError
 
@@ -16,6 +16,25 @@ from stock_agent.schemas.analysis import AgentState, StrategistResult, Investmen
 
 
 _PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "investment_analyst" / "system.md"
+
+
+class RevisionContext(TypedDict):
+    previous_response: dict[str, Any]
+    failed_checks: list[dict[str, Any]]
+    warnings: list[str]
+
+
+_REVISION_PROMPT = """
+이 요청은 Guardrail 검증에 실패한 투자 분석의 재작성 요청이다.
+
+다음 원칙에 따라 응답을 다시 작성하라.
+1. Guardrail이 지적한 모든 실패 항목을 수정한다.
+2. Quant, Qual/News, Competitor, Macro 분석에 없는 근거를 추가하지 않는다.
+3. 긍정적 근거만 선택적으로 반영하지 않고 주요 위험 요인을 함께 반영한다.
+4. 종합 근거보다 강한 BUY/SELL 의견을 제시하지 않는다.
+5. 수익 보장, 확정적 전망, 과도한 투자 권유 표현을 사용하지 않는다.
+6. 기존 JSON 출력 형식을 유지하고 수정된 결과만 반환한다.
+""".strip()
 
 
 def _load_system_prompt() -> str:
@@ -39,9 +58,11 @@ def _holding_payload(state: AgentState) -> list[dict[str, Any]]:
     ]
 
 
-def _analysis_context(state: AgentState) -> str:
-    return "\n".join(
-        [
+def _analysis_context(
+    state: AgentState,
+    revision_context: RevisionContext | None = None,
+) -> str:
+    sections = [
             f"user_query: {state.user_query}",
             f"user_profile: {state.user_profile.model_dump(mode='json')}",
             f"portfolio: cash_weight={state.portfolio.cash_weight}, holdings={_holding_payload(state)}",
@@ -52,8 +73,17 @@ def _analysis_context(state: AgentState) -> str:
             f"competitor: {state.competitor.model_dump(mode='json') if state.competitor else None}",
             f"macro: {state.macro.model_dump(mode='json') if state.macro else None}",
             f"current_strategist: {state.strategist.model_dump(mode='json') if state.strategist else None}",
-        ]
-    )
+    ]
+    if revision_context is not None:
+        sections.extend(
+            [
+                "revision_required: true",
+                f"previous_response: {revision_context['previous_response']}",
+                f"guardrail_failed_checks: {revision_context['failed_checks']}",
+                f"guardrail_warnings: {revision_context['warnings']}",
+            ]
+        )
+    return "\n".join(sections)
 
 
 def _merge_strategist_result(
@@ -76,19 +106,27 @@ def _merge_strategist_result(
     return StrategistResult(**payload)
 
 
-def run_investment_analyst(state: AgentState) -> AgentState:
+def run_investment_analyst(
+    state: AgentState,
+    *,
+    revision_context: RevisionContext | None = None,
+) -> AgentState:
     if state.strategist is None:
         raise ValueError("strategist result is required before investment analyst")
 
     settings = get_settings()
     llm_errors: list[str] = []
+    system_prompt = _load_system_prompt()
+    if revision_context is not None:
+        system_prompt = f"{system_prompt}\n\n{_REVISION_PROMPT}"
+    analysis_context = _analysis_context(state, revision_context)
 
     if settings.openrouter_api_key:
         try:
             parsed = openrouter_chat_json(
                 [
-                    OpenRouterChatMessage(role="system", content=_load_system_prompt()),
-                    OpenRouterChatMessage(role="user", content=_analysis_context(state)),
+                    OpenRouterChatMessage(role="system", content=system_prompt),
+                    OpenRouterChatMessage(role="user", content=analysis_context),
                 ],
                 max_tokens=900,
             )
@@ -135,8 +173,8 @@ def run_investment_analyst(state: AgentState) -> AgentState:
     try:
         parsed = chat_completion_json(
             [
-                ChatMessage(role="system", content=_load_system_prompt()),
-                ChatMessage(role="user", content=_analysis_context(state)),
+                ChatMessage(role="system", content=system_prompt),
+                ChatMessage(role="user", content=analysis_context),
             ]
         )
         state.strategist = _merge_strategist_result(
